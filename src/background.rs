@@ -418,8 +418,9 @@ fn switch_profiles(hwnd: HWND) {
         let mut all_answered = true;
         for (i, profile, previous) in jobs {
             let commands = profile.settings.commands_from(previous.as_ref());
-            let written = Mouse::open(&MODELS[i]).is_some_and(|mouse| {
-                commands.iter().all(|cmd| !matches!(mouse.apply(cmd), Err(Fault::Asleep | Fault::Lost)))
+            let written = Mouse::connect(&MODELS[i]).is_some_and(|mut mouse| {
+                mouse.identify().is_ok()
+                    && commands.iter().all(|cmd| !matches!(mouse.apply(cmd), Err(Fault::Asleep | Fault::Lost)))
             });
             trace(&format!(
                 "device={} profile={:?} writes={} {}",
@@ -510,8 +511,13 @@ fn check_battery(hwnd: HWND) {
     let mut low: Option<String> = None;
     let mut any_low = false;
     for model in MODELS {
-        let Some(mouse) = Mouse::open(model) else { continue };
-        let (Ok((level, charging)), Ok(threshold)) = (mouse.battery(), mouse.low_battery()) else { continue };
+        let Some(mut mouse) = Mouse::connect(model) else { continue };
+        if mouse.identify().is_err() {
+            continue; // asleep, or not one that answers
+        }
+        let (Ok(Some((level, charging))), Ok(Some(threshold))) = (mouse.battery(), mouse.low_battery()) else {
+            continue; // no battery to watch
+        };
         tip = format!("OpenDriver · {} {}%", model.name, level);
         if !charging && level <= threshold {
             any_low = true;
@@ -614,15 +620,13 @@ mod hardware {
     fn helper_switches_profiles_with_the_app_in_front() {
         let exe = std::env::var("OPENDRIVER_EXE").expect("set OPENDRIVER_EXE to the built opendriver.exe");
         let model = &MODELS[0];
-        let mouse = Mouse::open(model).expect("no dongle or cable found");
+        let mut mouse = Mouse::connect(model).expect("no dongle or cable found");
         let started = Instant::now();
-        let before = loop {
-            match mouse.settings(None) {
-                Ok(s) => break s,
-                Err(Fault::Asleep) if started.elapsed().as_secs() < 600 => sleep(Duration::from_millis(400)),
-                Err(e) => panic!("mouse did not answer: {e:?}"),
-            }
-        };
+        while let Err(fault) = mouse.identify() {
+            assert!(fault == Fault::Asleep && started.elapsed().as_secs() < 600, "mouse did not answer: {fault:?}");
+            sleep(Duration::from_millis(400));
+        }
+        let before = mouse.settings(None).expect("could not read settings");
         let _restore = crate::razer::RestoreOnDrop { mouse: &mouse, settings: before.clone() };
         // The second profile differs in one harmless setting.
         let mut alt = before.clone();

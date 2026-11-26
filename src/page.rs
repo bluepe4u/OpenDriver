@@ -1,17 +1,14 @@
 //! One device: its connection to the worker and its settings page.
 
-use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Align, Key, Layout};
+use eframe::egui::{self, Align, Key, Layout, Modifiers};
 
 use crate::devices::{ButtonSpec, Model};
 use crate::keys;
-use crate::model::{self, Callout};
 use crate::pages::Shared;
 use crate::profiles::{self, Profile};
-use crate::razer::{self, Bind, Button, Cmd, DPI_MIN, Dpi, Effect, Light, Link, Settings, Snapshot};
+use crate::razer::{Bind, Button, Cmd, DPI_MIN, Dpi, Effect, Hub, Light, Link, Power, Settings, Snapshot};
 use crate::ui::{self, Palette, mono, regular, semibold};
 
 const DEBOUNCE: Duration = Duration::from_millis(250);
@@ -26,11 +23,95 @@ const COLORS: [[u8; 3]; 8] = [
     [0xFF, 0x9F, 0x0A],
 ];
 
+/// What was changed from this window, so it can be taken back.
+///
+/// A step is recorded when a change made here has reached the device; what
+/// the device changes by itself (its DPI button) is followed without one.
+#[derive(Default)]
+pub struct History {
+    /// What the device was on when it connected.
+    original: Option<Settings>,
+    /// What it was last known to have settled on.
+    baseline: Option<Settings>,
+    past: Vec<Settings>,
+    future: Vec<Settings>,
+    /// A change made here is on its way to the device.
+    dirty: bool,
+}
+
+impl History {
+    const DEPTH: usize = 50;
+
+    /// A change is being made from this window.
+    pub fn touch(&mut self) {
+        self.dirty = true;
+    }
+
+    /// The device has settled on `now`.
+    pub fn settle(&mut self, now: &Settings) {
+        if self.original.is_none() {
+            self.original = Some(now.clone());
+        }
+        if let Some(before) = self.baseline.take()
+            && self.dirty
+            && before != *now
+        {
+            self.past.push(before);
+            if self.past.len() > Self::DEPTH {
+                self.past.remove(0);
+            }
+            self.future.clear();
+        }
+        self.baseline = Some(now.clone());
+        self.dirty = false;
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.past.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.future.is_empty()
+    }
+
+    /// Whether the device differs from how it was found.
+    pub fn can_revert(&self, now: &Settings) -> bool {
+        self.original.as_ref().is_some_and(|original| original != now)
+    }
+
+    /// Step back: returns what to put the device on.
+    pub fn undo(&mut self, now: &Settings) -> Option<Settings> {
+        let target = self.past.pop()?;
+        self.future.push(now.clone());
+        self.baseline = Some(target.clone());
+        self.dirty = false;
+        Some(target)
+    }
+
+    pub fn redo(&mut self, now: &Settings) -> Option<Settings> {
+        let target = self.future.pop()?;
+        self.past.push(now.clone());
+        self.baseline = Some(target.clone());
+        self.dirty = false;
+        Some(target)
+    }
+
+    pub fn original(&self) -> Option<&Settings> {
+        self.original.as_ref()
+    }
+
+    /// The device went away; the next one starts afresh.
+    pub fn forget(&mut self) {
+        *self = History::default();
+    }
+}
+
 pub struct Device {
     pub model: &'static Model,
+    /// Position in the catalogue, which is how the worker knows the device.
+    index: usize,
     /// `None` in demo mode, where nothing is sent anywhere.
-    tx: Option<Sender<Cmd>>,
-    shared: Arc<Mutex<Snapshot>>,
+    hub: Option<Hub>,
     pub snap: Snapshot,
     /// What the controls show; follows the device except while being edited.
     edit: Option<Settings>,
@@ -38,6 +119,7 @@ pub struct Device {
     sent: u64,
     /// Changes from sliders, held back briefly so a drag is one write.
     pending: Vec<(Cmd, Instant)>,
+    history: History,
     profiles: Vec<Profile>,
     /// Show separate X and Y sliders even while both values are equal.
     split: bool,
@@ -45,7 +127,11 @@ pub struct Device {
     dpi_text: Option<(String, bool)>,
     /// Name being typed for a new profile, and whether it still needs focus.
     profile_name: Option<(String, bool)>,
-    /// 0 = settings, 1 = buttons.
+    /// A share code being pasted in, and whether the field still needs focus.
+    import_code: Option<(String, bool)>,
+    /// What the last copy or import did, shown briefly.
+    share_note: Option<(&'static str, Instant)>,
+    /// Which tab is showing: an index into `tabs()`.
     tab: usize,
     /// Button layer being edited: 0 = normal, 1 = shift.
     layer: usize,
@@ -60,10 +146,6 @@ pub struct Device {
     /// DPI offered for a clutch bind, and index of the rapid-fire rate offered.
     clutch_dpi: f32,
     turbo_rate: usize,
-    /// How the blueprint model is turned.
-    view: model::View,
-    /// Button id under the pointer, in the list or on the model.
-    hover: Option<u8>,
     /// The app rule being put together: program name and chosen profile.
     rule_app: String,
     rule_profile: Option<String>,
@@ -71,28 +153,49 @@ pub struct Device {
     running: Option<Vec<String>>,
 }
 
+/// Where a device's state comes from.
+pub enum Source {
+    /// The worker serving real hardware.
+    Live(Hub),
+    /// Sample data, for `--demo`.
+    Demo,
+    /// A catalogue entry that is not shown as connected in the demo.
+    Absent,
+}
+
+/// The tabs of a device page.
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Settings,
+    Buttons,
+    Apps,
+}
+
 impl Device {
-    pub fn new(model: &'static Model, ctx: &egui::Context, demo: bool) -> Self {
-        let (tx, shared, profiles) = if demo {
-            let (snap, profiles) = demo_data();
-            (None, Arc::new(Mutex::new(snap)), profiles)
-        } else {
-            let repaint = ctx.clone();
-            let (tx, shared) = razer::spawn(model, move || repaint.request_repaint());
-            (Some(tx), shared, profiles::load(model.id))
+    pub fn new(model: &'static Model, index: usize, source: Source) -> Self {
+        let (hub, snap, profiles) = match source {
+            Source::Live(hub) => (Some(hub), Snapshot::default(), profiles::load(model.id)),
+            Source::Demo => {
+                let (snap, profiles) = demo_data(model);
+                (None, snap, profiles)
+            }
+            Source::Absent => (None, Snapshot::default(), Vec::new()),
         };
         Device {
             model,
-            tx,
-            shared,
-            snap: Snapshot::default(),
+            index,
+            hub,
+            snap,
             edit: None,
             sent: 0,
             pending: Vec::new(),
+            history: History::default(),
             profiles,
             split: false,
             dpi_text: None,
             profile_name: None,
+            import_code: None,
+            share_note: None,
             tab: 0,
             layer: 0,
             picking: None,
@@ -101,34 +204,44 @@ impl Device {
             fresh: false,
             clutch_dpi: 400.0,
             turbo_rate: 1,
-            view: model::View::default(),
-            hover: None,
             rule_app: String::new(),
             rule_profile: None,
             running: None,
         }
     }
 
+    /// Hand a command to the worker without recording a step.
+    fn send_quiet(&mut self, cmd: Cmd) {
+        if let Some(hub) = &self.hub {
+            self.sent += 1;
+            hub.send(self.index, cmd);
+        }
+    }
+
     /// Write a change to the device now.
     fn send(&mut self, cmd: Cmd) {
-        if let Some(tx) = &self.tx {
-            self.sent += 1;
-            let _ = tx.send(cmd);
-        }
+        self.history.touch();
+        self.send_quiet(cmd);
     }
 
     /// Read the device again from scratch.
     pub fn reload(&mut self) {
-        self.send(Cmd::Reload);
+        if self.snap.link == Link::Online {
+            self.send_quiet(Cmd::Reload);
+        }
     }
 
     /// Write a change once the user stops adjusting it.
     fn send_later(&mut self, cmd: Cmd) {
+        self.history.touch();
         self.pending.retain(|(c, _)| c.key() != cmd.key());
         self.pending.push((cmd, Instant::now() + DEBOUNCE));
     }
 
     pub fn flush(&mut self, ctx: &egui::Context) {
+        if self.pending.is_empty() {
+            return;
+        }
         let now = Instant::now();
         let (due, waiting): (Vec<_>, Vec<_>) = self.pending.drain(..).partition(|(_, at)| *at <= now);
         self.pending = waiting;
@@ -142,74 +255,155 @@ impl Device {
 
     /// Take the device's state as the truth unless the user is mid-change.
     pub fn sync(&mut self, pointer_down: bool) {
-        self.snap = self.shared.lock().unwrap().clone();
-        if self.tx.is_none() && self.edit.is_some() {
-            return; // demo: nothing to follow, so edits simply stay
-        }
-        let settled = self.snap.seq == self.sent && self.pending.is_empty() && !pointer_down;
-        if self.snap.settings.is_none() {
-            self.edit = None;
-        } else if settled || self.edit.is_none() {
-            self.edit = self.snap.settings.clone();
+        let quiet = self.pending.is_empty() && !pointer_down;
+        let Some(hub) = &self.hub else {
+            // Demo: nothing to follow, so what the controls show is the state.
+            if self.edit.is_none() {
+                self.edit = self.snap.settings.clone();
+            }
+            if quiet && let Some(now) = &self.edit {
+                self.history.settle(now);
+            }
+            return;
+        };
+        self.snap = hub.snapshot(self.index);
+        let settled = quiet && self.snap.seq == self.sent;
+        match &self.snap.settings {
+            None => {
+                self.edit = None;
+                self.history.forget();
+            }
+            Some(now) => {
+                if settled || self.edit.is_none() {
+                    self.edit = Some(now.clone());
+                }
+                if settled {
+                    self.history.settle(now);
+                }
+            }
         }
     }
 
     fn save_profiles(&self) {
-        if self.tx.is_some() {
+        if self.hub.is_some() {
             profiles::save(self.model.id, &self.profiles);
             // A running helper switches between these, so it has to hear about edits.
             crate::background::reload();
         }
     }
 
+    /// Show the tab at this position, if there is one.
+    pub fn show_tab(&mut self, tab: usize) {
+        self.tab = tab;
+    }
+
+    /// Whether the device is plugged in (awake or not).
+    pub fn present(&self) -> bool {
+        self.snap.link != Link::Missing
+    }
+
     /// One-line state for the device list.
     pub fn status(&self) -> String {
-        match self.snap.link {
-            Link::Online if self.snap.charging => format!("Charging · {}%", self.snap.battery),
-            Link::Online => format!("{} · {}%", self.model.kind, self.snap.battery),
-            Link::Asleep => "Asleep".into(),
-            Link::Missing => "Not connected".into(),
+        match (self.snap.link, self.snap.battery) {
+            (Link::Online, Some((level, true))) => format!("Charging · {level}%"),
+            (Link::Online, Some((level, false))) => format!("{} · {level}%", self.model.kind),
+            (Link::Online, None) => format!("{} · cable", self.model.kind),
+            (Link::Asleep, _) => "Asleep".into(),
+            (Link::Missing, _) => "Not connected".into(),
         }
+    }
+
+    fn tabs(&self, s: &Settings) -> Vec<(Tab, &'static str)> {
+        let mut tabs = vec![(Tab::Settings, "Settings")];
+        if !s.buttons.is_empty() {
+            tabs.push((Tab::Buttons, "Buttons"));
+        }
+        tabs.push((Tab::Apps, "Apps"));
+        tabs
     }
 
     pub fn page(&mut self, ui: &mut egui::Ui, p: &Palette, shared: &mut Shared) {
         ui.add_space(16.0);
-        match self.edit.take() {
-            Some(mut s) => {
-                if s.buttons.is_empty() {
-                    self.tab = 0;
-                } else {
-                    ui::segmented(ui, p, "device-tab", &["Settings", "Buttons", "Apps"], &mut self.tab, Some(340.0));
-                    ui.add_space(6.0);
-                }
-                if self.snap.link != Link::Online {
-                    ui.disable();
-                }
-                if self.tab == 1 {
-                    self.buttons_tab(ui, p, &mut s, shared);
-                } else if self.tab == 2 {
-                    self.apps_tab(ui, p, shared);
-                } else if ui.available_width() >= 640.0 {
-                    ui.spacing_mut().item_spacing.x = 14.0;
-                    ui.columns(2, |cols| {
-                        self.sensitivity(&mut cols[0], p, &mut s);
-                        self.power(&mut cols[0], p, &mut s);
-                        self.polling(&mut cols[1], p, &mut s);
-                        self.lighting(&mut cols[1], p, &mut s);
-                        self.profiles_card(&mut cols[1], p, &mut s);
-                    });
-                } else {
-                    self.sensitivity(ui, p, &mut s);
-                    self.polling(ui, p, &mut s);
-                    self.power(ui, p, &mut s);
-                    self.lighting(ui, p, &mut s);
-                    self.profiles_card(ui, p, &mut s);
-                }
-                self.footer(ui, p);
-                self.edit = Some(s);
-            }
-            None => self.empty(ui, p),
+        let Some(mut s) = self.edit.take() else {
+            self.empty(ui, p);
+            return;
+        };
+        if self.snap.link != Link::Online {
+            ui.disable();
         }
+
+        // Tabs on the left; undo, redo and revert on the right.
+        let tabs = self.tabs(&s);
+        self.tab = self.tab.min(tabs.len() - 1);
+        let mut jump: Option<Settings> = None;
+        ui::line(ui, 34.0, |ui| {
+            let labels: Vec<&str> = tabs.iter().map(|(_, label)| *label).collect();
+            let width = 113.0 * tabs.len() as f32;
+            ui::segmented(ui, p, "device-tab", &labels, &mut self.tab, Some(width));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 14.0;
+                let quiet = !ui.ctx().egui_wants_keyboard_input();
+                let keys = |ui: &mut egui::Ui, shift: bool, key: Key| {
+                    let mods = if shift { Modifiers::CTRL | Modifiers::SHIFT } else { Modifiers::CTRL };
+                    quiet && ui.input_mut(|i| i.consume_key(mods, key))
+                };
+                let revert = ui::link_if(ui, p, "Revert", self.history.can_revert(&s));
+                let redo_keys = keys(ui, true, Key::Z) || keys(ui, false, Key::Y);
+                let redo = ui::link_if(ui, p, "Redo", self.history.can_redo()) || redo_keys;
+                let undo = ui::link_if(ui, p, "Undo", self.history.can_undo()) || keys(ui, false, Key::Z);
+                if undo {
+                    jump = self.history.undo(&s);
+                } else if redo {
+                    jump = self.history.redo(&s);
+                } else if revert && let Some(original) = self.history.original().cloned() {
+                    // Going back to the start is a change like any other: it can be undone.
+                    self.history.touch();
+                    jump = Some(original);
+                }
+            });
+        });
+        ui.add_space(6.0);
+        if let Some(target) = jump {
+            for cmd in target.commands_from(Some(&s)) {
+                self.send_quiet(cmd);
+            }
+            s = target;
+        }
+
+        if !self.model.tested {
+            ui::card(ui, p, "Not yet run on real hardware", |ui| {
+                ui::caption(
+                    ui,
+                    p,
+                    "Support for this model comes from the OpenRazer project's device data. The settings below should work; button binds stay off until they have been confirmed on a real one.",
+                );
+                ui.add_space(2.0);
+            });
+        }
+        let wide = ui.available_width() >= 640.0;
+        match tabs[self.tab].0 {
+            Tab::Buttons => self.buttons_tab(ui, p, &mut s, shared),
+            Tab::Apps => self.apps_tab(ui, p, shared),
+            Tab::Settings if wide => {
+                ui.spacing_mut().item_spacing.x = 14.0;
+                ui.columns(2, |cols| {
+                    self.sensitivity(&mut cols[0], p, &mut s);
+                    self.power(&mut cols[0], p, &mut s);
+                    self.polling(&mut cols[1], p, &mut s);
+                    self.lighting(&mut cols[1], p, &mut s);
+                    self.profiles_card(&mut cols[1], p, &mut s);
+                });
+            }
+            Tab::Settings => {
+                self.sensitivity(ui, p, &mut s);
+                self.polling(ui, p, &mut s);
+                self.power(ui, p, &mut s);
+                self.lighting(ui, p, &mut s);
+                self.profiles_card(ui, p, &mut s);
+            }
+        }
+        self.footer(ui, p);
+        self.edit = Some(s);
         ui.add_space(8.0);
     }
 
@@ -349,6 +543,9 @@ impl Device {
             }
         }
 
+        if s.stages.is_empty() {
+            return; // a device without DPI stages
+        }
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui::text(ui, "Stages", regular(14.0), p.text);
@@ -400,23 +597,24 @@ impl Device {
     }
 
     fn power(&mut self, ui: &mut egui::Ui, p: &Palette, s: &mut Settings) {
+        let Some(power) = &mut s.power else { return }; // a device without a battery
         ui::card(ui, p, "Power", |ui| {
-            let mut minutes = s.idle as f32 / 60.0;
-            ui::row(ui, p, "Sleep after", &format!("{} min", (s.idle + 30) / 60));
+            let mut minutes = power.idle as f32 / 60.0;
+            ui::row(ui, p, "Sleep after", &format!("{} min", (power.idle + 30) / 60));
             if ui::slider(ui, p, "idle", &mut minutes, 1.0, 15.0, false) {
                 let idle = minutes.round() as u16 * 60;
-                if idle != s.idle {
-                    s.idle = idle;
+                if idle != power.idle {
+                    power.idle = idle;
                     self.send_later(Cmd::Idle(idle));
                 }
             }
             ui.add_space(6.0);
-            let mut low = s.low_battery as f32;
-            ui::row(ui, p, "Low battery warning", &format!("{}%", s.low_battery));
+            let mut low = power.low_battery as f32;
+            ui::row(ui, p, "Low battery warning", &format!("{}%", power.low_battery));
             if ui::slider(ui, p, "low", &mut low, 5.0, 50.0, false) {
                 let low = (low / 5.0).round() as u8 * 5;
-                if low != s.low_battery {
-                    s.low_battery = low;
+                if low != power.low_battery {
+                    power.low_battery = low;
                     self.send_later(Cmd::LowBattery(low));
                 }
             }
@@ -496,10 +694,12 @@ impl Device {
                     }
                 });
                 if let Some(i) = apply {
-                    *s = self.profiles[i].settings.clone();
-                    for cmd in s.commands() {
+                    // Only what differs from the current settings is written.
+                    let target = self.profiles[i].settings.clone();
+                    for cmd in target.commands_from(Some(s)) {
                         self.send(cmd);
                     }
+                    *s = target;
                 }
             }
 
@@ -545,7 +745,73 @@ impl Device {
                     }
                 });
             }
+            self.sharing(ui, p, s, current);
         });
+    }
+
+    /// Share codes: a profile as a line of text to send to someone, and the
+    /// field that takes one in.
+    fn sharing(&mut self, ui: &mut egui::Ui, p: &Palette, s: &Settings, current: Option<usize>) {
+        if let Some((mut code, focus)) = self.import_code.take() {
+            let mut keep = true;
+            ui.horizontal(|ui| {
+                let resp = ui::text_field(ui, p, &mut code, "Paste a share code", 150.0);
+                if focus {
+                    resp.request_focus();
+                }
+                let entered = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                let import = ui::button(ui, p, "Import") || entered;
+                let cancel = ui::link(ui, p, "Cancel") || ui.input(|i| i.key_pressed(Key::Escape));
+                if import {
+                    match profiles::from_share_code(&code) {
+                        Some(mut profile) => {
+                            // Keep an existing profile of the same name.
+                            let taken = |name: &str| self.profiles.iter().any(|existing| existing.name == name);
+                            let base = profile.name.clone();
+                            let mut n = 2;
+                            while taken(&profile.name) {
+                                profile.name = profiles::clean_name(&format!("{base} {n}"));
+                                n += 1;
+                            }
+                            self.profiles.push(profile);
+                            self.save_profiles();
+                            self.share_note = Some(("Imported. Click the profile to apply it.", Instant::now()));
+                            keep = false;
+                        }
+                        None => self.share_note = Some(("That is not a valid share code.", Instant::now())),
+                    }
+                } else if cancel {
+                    keep = false;
+                }
+            });
+            if keep {
+                self.import_code = Some((code, false));
+            }
+        } else {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 14.0;
+                if ui::link(ui, p, "Copy share code") {
+                    // The active profile under its name, or the current settings.
+                    let profile = match current {
+                        Some(i) => self.profiles[i].clone(),
+                        None => Profile { name: "Shared".into(), settings: s.clone() },
+                    };
+                    ui.ctx().copy_text(profiles::share_code(&profile));
+                    self.share_note = Some(("Copied to the clipboard.", Instant::now()));
+                }
+                if ui::link(ui, p, "Import code…") {
+                    self.import_code = Some((String::new(), true));
+                }
+            });
+        }
+        if let Some((note, since)) = self.share_note {
+            if since.elapsed() < Duration::from_secs(4) {
+                ui::caption(ui, p, note);
+                ui.ctx().request_repaint_after(Duration::from_secs(1));
+            } else {
+                self.share_note = None;
+            }
+        }
     }
 
     fn footer(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -560,17 +826,20 @@ impl Device {
     }
 }
 
-/// Sample data for `--demo`, to look at the UI without any hardware.
-fn demo_data() -> (Snapshot, Vec<Profile>) {
+/// Sample data for `--demo`, to look at the UI without any hardware. It is
+/// shaped like the model: a cable-only mouse has no battery, and an entry
+/// without binds shows none.
+fn demo_data(model: &'static Model) -> (Snapshot, Vec<Profile>) {
+    let wireless = model.dongle_pid.is_some();
+    let basic = !wireless;
     let settings = Settings {
         dpi: (1600, 1600),
-        stages: vec![(400, 400), (800, 800), (1600, 1600), (3200, 3200), (6400, 6400)],
-        active: Some(2),
+        stages: if basic { Vec::new() } else { vec![(400, 400), (800, 800), (1600, 1600), (3200, 3200), (6400, 6400)] },
+        active: if basic { None } else { Some(2) },
         poll: 500,
-        idle: 300,
-        low_battery: 15,
-        light: Some(Light { effect: Effect::Static, color: COLORS[1], brightness: 40, reverse: false }),
-        buttons: crate::devices::MODELS[0]
+        power: wireless.then_some(Power { idle: 300, low_battery: 15 }),
+        light: (!basic).then_some(Light { effect: Effect::Static, color: COLORS[1], brightness: 40, reverse: false }),
+        buttons: model
             .buttons
             .iter()
             .map(|spec| {
@@ -585,7 +854,7 @@ fn demo_data() -> (Snapshot, Vec<Profile>) {
     };
     let mut precise = settings.clone();
     precise.dpi = (800, 800);
-    precise.active = Some(1);
+    precise.active = if basic { None } else { Some(1) };
     precise.poll = 1000;
     let profiles = vec![
         Profile { name: "Work".into(), settings: settings.clone() },
@@ -593,11 +862,10 @@ fn demo_data() -> (Snapshot, Vec<Profile>) {
     ];
     let snap = Snapshot {
         link: Link::Online,
-        wired: false,
+        wired: !wireless,
         firmware: "1.00".into(),
         serial: "DEMO0000000000".into(),
-        battery: 82,
-        charging: false,
+        battery: wireless.then_some((82, false)),
         settings: Some(settings),
         seq: 0,
     };
@@ -663,16 +931,15 @@ fn bind_label(spec: &ButtonSpec, bind: &Bind, shared: &Shared) -> String {
 
 impl Device {
     fn buttons_tab(&mut self, ui: &mut egui::Ui, p: &Palette, s: &mut Settings, shared: &mut Shared) {
-        let lit = self.hover.take();
         if ui.available_width() >= 640.0 {
             ui.spacing_mut().item_spacing.x = 14.0;
             ui.columns(2, |cols| {
-                self.button_list(&mut cols[0], p, s, shared, lit);
-                self.button_model(&mut cols[1], p, s, shared, lit, 388.0);
+                self.button_list(&mut cols[0], p, s, shared);
+                self.button_help(&mut cols[1], p, s);
             });
         } else {
-            self.button_model(ui, p, s, shared, lit, 300.0);
-            self.button_list(ui, p, s, shared, lit);
+            self.button_list(ui, p, s, shared);
+            self.button_help(ui, p, s);
         }
         self.picker(ui.ctx(), p, s, shared);
     }
@@ -684,90 +951,69 @@ impl Device {
         self.fresh = true;
     }
 
-    fn button_list(&mut self, ui: &mut egui::Ui, p: &Palette, s: &mut Settings, shared: &mut Shared, lit: Option<u8>) {
+    fn button_list(&mut self, ui: &mut egui::Ui, p: &Palette, s: &mut Settings, shared: &mut Shared) {
         let model = self.model;
-        let mut reset = false;
-        ui::card_with(
-            ui,
-            p,
-            "Buttons",
-            |ui| reset = ui::link(ui, p, "Reset all"),
-            |ui| {
-                ui::segmented(ui, p, "button-layer", &["Normal", "Shift layer"], &mut self.layer, None);
-                ui.spacing_mut().item_spacing.y = 0.0;
-                ui.add_space(6.0);
-                for (i, button) in s.buttons.iter().enumerate() {
-                    let Some(spec) = model.buttons.iter().find(|b| b.id == button.id) else { continue };
-                    let bind = &button.layers[self.layer];
-                    let changed = *bind != Bind::Mouse(spec.default);
-                    let index = format!("{:02}", i + 1);
-                    let label = bind_label(spec, bind, shared);
-                    let (clicked, hovered) =
-                        ui::value_row(ui, p, &index, spec.name, &label, changed, lit == Some(button.id));
-                    if hovered {
-                        self.hover = Some(button.id);
-                    }
-                    if clicked {
-                        self.open_picker(i);
-                    }
-                }
-                ui.add_space(6.0);
-                ui.spacing_mut().item_spacing.y = 4.0;
-                ui::caption(ui, p, "Binds are stored in the device and work on any computer.");
-                ui::caption(ui, p, "Hold a button set to “Shift layer” and the others use their Shift-layer function.");
-                ui.add_space(2.0);
-            },
-        );
-        if reset {
-            for button in &mut s.buttons {
+        ui::card(ui, p, "Buttons", |ui| {
+            ui::segmented(ui, p, "button-layer", &["Normal", "Shift layer"], &mut self.layer, None);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.add_space(6.0);
+            let mut open = None;
+            for (i, button) in s.buttons.iter().enumerate() {
                 let Some(spec) = model.buttons.iter().find(|b| b.id == button.id) else { continue };
-                for layer in 0..2 {
-                    let default = Bind::Mouse(spec.default);
-                    if button.layers[layer] != default {
-                        button.layers[layer] = default.clone();
-                        self.send(Cmd::Bind(button.id, layer as u8, default));
+                let bind = &button.layers[self.layer];
+                let changed = *bind != Bind::Mouse(spec.default);
+                let label = bind_label(spec, bind, shared);
+                if ui::value_row(ui, p, &format!("{:02}", i + 1), spec.name, &label, changed) {
+                    open = Some(i);
+                }
+            }
+            if let Some(i) = open {
+                self.open_picker(i);
+            }
+            ui.add_space(4.0);
+        });
+    }
+
+    fn button_help(&mut self, ui: &mut egui::Ui, p: &Palette, s: &mut Settings) {
+        let model = self.model;
+        ui::card(ui, p, "How binds work", |ui| {
+            ui::caption(
+                ui,
+                p,
+                "Binds are stored in the device. They keep working on any computer, with OpenDriver closed.",
+            );
+            ui::caption(
+                ui,
+                p,
+                "Bind a button to “Shift layer” and, while you hold it, every other button does what it is set to on the Shift layer instead.",
+            );
+            ui::caption(
+                ui,
+                p,
+                "Macros are the exception: the device only sends a trigger key, and the background helper plays the macro.",
+            );
+            ui.add_space(2.0);
+        });
+        ui::card(ui, p, "Reset", |ui| {
+            ui::caption(
+                ui,
+                p,
+                "Put every button back to what it did out of the box, on both layers. Undo takes it back.",
+            );
+            if ui::pill(ui, p, "Reset all buttons", false) {
+                for button in &mut s.buttons {
+                    let Some(spec) = model.buttons.iter().find(|b| b.id == button.id) else { continue };
+                    for layer in 0..2 {
+                        let default = Bind::Mouse(spec.default);
+                        if button.layers[layer] != default {
+                            button.layers[layer] = default.clone();
+                            self.send(Cmd::Bind(button.id, layer as u8, default));
+                        }
                     }
                 }
             }
-        }
-    }
-
-    /// The blueprint: every part is numbered like its row in the list.
-    fn button_model(
-        &mut self,
-        ui: &mut egui::Ui,
-        p: &Palette,
-        s: &mut Settings,
-        shared: &mut Shared,
-        lit: Option<u8>,
-        height: f32,
-    ) {
-        let model = self.model;
-        let callouts: Vec<Callout<'_>> = s
-            .buttons
-            .iter()
-            .enumerate()
-            .filter_map(|(i, button)| {
-                let spec = model.buttons.iter().find(|b| b.id == button.id)?;
-                Some(Callout {
-                    id: button.id,
-                    index: format!("{:02}", i + 1),
-                    name: spec.name,
-                    value: bind_label(spec, &button.layers[self.layer], shared),
-                })
-            })
-            .collect();
-        let title = format!("{} {}", model.maker, model.name);
-        let outcome = model::blueprint(ui, p, &mut self.view, &title, &callouts, lit, height);
-        if outcome.hovered.is_some() {
-            self.hover = outcome.hovered;
-        }
-        if let Some(id) = outcome.clicked
-            && let Some(index) = s.buttons.iter().position(|b| b.id == id)
-        {
-            self.open_picker(index);
-        }
-        ui.add_space(6.0);
+            ui.add_space(4.0);
+        });
     }
 
     /// The dialog that chooses what one button does.
@@ -1136,5 +1382,86 @@ impl Device {
             }
             ui.add_space(2.0);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings(dpi: u16) -> Settings {
+        Settings {
+            dpi: (dpi, dpi),
+            stages: Vec::new(),
+            active: None,
+            poll: 500,
+            power: None,
+            light: None,
+            buttons: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn history_steps_back_and_forth() {
+        let mut h = History::default();
+        let (a, b, c) = (settings(800), settings(1600), settings(3200));
+        h.settle(&a);
+        assert!(!h.can_undo() && !h.can_revert(&a));
+
+        // Two changes made here, each reaching the device.
+        h.touch();
+        h.settle(&b);
+        h.touch();
+        h.settle(&c);
+        assert!(h.can_undo() && !h.can_redo() && h.can_revert(&c));
+
+        assert_eq!(h.undo(&c), Some(b.clone()));
+        h.settle(&b); // the device follows; that is not a new step
+        assert_eq!(h.undo(&b), Some(a.clone()));
+        h.settle(&a);
+        assert!(!h.can_undo() && h.can_redo() && !h.can_revert(&a));
+        assert_eq!(h.undo(&a), None);
+
+        assert_eq!(h.redo(&a), Some(b.clone()));
+        h.settle(&b);
+        assert_eq!(h.redo(&b), Some(c.clone()));
+        h.settle(&c);
+        assert!(!h.can_redo());
+
+        // A new change after stepping back drops what could have been redone.
+        assert_eq!(h.undo(&c), Some(b.clone()));
+        h.settle(&b);
+        h.touch();
+        h.settle(&settings(1000));
+        assert!(!h.can_redo());
+        assert_eq!(h.original(), Some(&a));
+    }
+
+    #[test]
+    fn history_ignores_what_the_device_does_by_itself() {
+        let mut h = History::default();
+        h.settle(&settings(800));
+        // The DPI button on the mouse: no change was made here.
+        h.settle(&settings(1600));
+        assert!(!h.can_undo());
+        // A change made here that the device did not take is not a step either.
+        h.touch();
+        h.settle(&settings(1600));
+        assert!(!h.can_undo());
+        // Unplugging forgets everything.
+        h.touch();
+        h.settle(&settings(400));
+        h.forget();
+        assert!(!h.can_undo() && h.original().is_none());
+    }
+
+    #[test]
+    fn history_is_bounded() {
+        let mut h = History::default();
+        for dpi in 0..200u16 {
+            h.touch();
+            h.settle(&settings(100 + dpi));
+        }
+        assert_eq!(h.past.len(), History::DEPTH);
     }
 }

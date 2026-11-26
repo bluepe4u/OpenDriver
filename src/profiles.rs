@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use crate::razer::{Bind, Button, Dpi, Effect, Light, Settings};
+use crate::razer::{Bind, Button, Dpi, Effect, Light, Power, Settings};
 
 pub const NAME_LIMIT: usize = 20;
 
@@ -34,6 +34,66 @@ pub fn save(device_id: &str, profiles: &[Profile]) {
 pub fn clean_name(name: &str) -> String {
     let cleaned: String = name.chars().filter(|c| !c.is_control() && *c != '[' && *c != ']').collect();
     cleaned.trim().chars().take(NAME_LIMIT).collect()
+}
+
+const SHARE_PREFIX: &str = "OD1.";
+const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+fn base64(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n =
+            (chunk[0] as u32) << 16 | (*chunk.get(1).unwrap_or(&0) as u32) << 8 | *chunk.get(2).unwrap_or(&0) as u32;
+        // One more character than there are bytes; no padding.
+        for k in 0..=chunk.len() {
+            out.push(BASE64[(n >> (18 - 6 * k) & 63) as usize] as char);
+        }
+    }
+    out
+}
+
+fn unbase64(text: &str) -> Option<Vec<u8>> {
+    let digits: Option<Vec<u32>> =
+        text.bytes().map(|c| BASE64.iter().position(|b| *b == c).map(|at| at as u32)).collect();
+    let digits = digits?;
+    let mut out = Vec::with_capacity(digits.len() * 3 / 4);
+    for chunk in digits.chunks(4) {
+        if chunk.len() == 1 {
+            return None; // a lone character cannot hold a byte
+        }
+        let n = chunk.iter().enumerate().fold(0, |n, (k, d)| n | d << (18 - 6 * k));
+        for k in 0..chunk.len() - 1 {
+            out.push((n >> (16 - 8 * k)) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// Fletcher-16: enough to catch a code that was cut short or mistyped.
+fn checksum(bytes: &[u8]) -> u16 {
+    let (mut a, mut b) = (0u16, 0u16);
+    for byte in bytes {
+        a = (a + *byte as u16) % 255;
+        b = (b + a) % 255;
+    }
+    b << 8 | a
+}
+
+/// A profile as one line of text that can be sent to someone else.
+pub fn share_code(profile: &Profile) -> String {
+    let text = format(std::slice::from_ref(profile));
+    format!("{SHARE_PREFIX}{}.{:04x}", base64(text.as_bytes()), checksum(text.as_bytes()))
+}
+
+/// The profile in a share code, if the code is intact.
+pub fn from_share_code(code: &str) -> Option<Profile> {
+    let code: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+    let (body, sum) = code.strip_prefix(SHARE_PREFIX)?.rsplit_once('.')?;
+    let bytes = unbase64(body)?;
+    if u16::from_str_radix(sum, 16).ok()? != checksum(&bytes) {
+        return None;
+    }
+    parse(&String::from_utf8(bytes).ok()?).into_iter().next()
 }
 
 fn dpi_text((x, y): Dpi) -> String {
@@ -66,7 +126,10 @@ fn format(profiles: &[Profile]) -> String {
         if let Some(active) = s.active {
             out += &format!("active={active}\n");
         }
-        out += &format!("poll={}\nidle={}\nlow_battery={}\n", s.poll, s.idle, s.low_battery);
+        out += &format!("poll={}\n", s.poll);
+        if let Some(power) = s.power {
+            out += &format!("idle={}\nlow_battery={}\n", power.idle, power.low_battery);
+        }
         if let Some(l) = s.light {
             let [r, g, b] = l.color;
             out += &format!(
@@ -160,8 +223,7 @@ fn parse(text: &str) -> Vec<Profile> {
         stages: Vec::new(),
         active: None,
         poll: 500,
-        idle: 300,
-        low_battery: 15,
+        power: None,
         light: None,
         buttons: Vec::new(),
     };
@@ -180,8 +242,15 @@ fn parse(text: &str) -> Vec<Profile> {
             "stages" => s.stages = value.split_whitespace().filter_map(dpi_parse).collect(),
             "active" => s.active = value.parse().ok(),
             "poll" => s.poll = value.parse().unwrap_or(s.poll),
-            "idle" => s.idle = value.parse().unwrap_or(s.idle),
-            "low_battery" => s.low_battery = value.parse().unwrap_or(s.low_battery),
+            // Either line makes the profile carry power settings.
+            "idle" => {
+                let power = s.power.get_or_insert(Power { idle: 300, low_battery: 15 });
+                power.idle = value.parse().unwrap_or(power.idle);
+            }
+            "low_battery" => {
+                let power = s.power.get_or_insert(Power { idle: 300, low_battery: 15 });
+                power.low_battery = value.parse().unwrap_or(power.low_battery);
+            }
             "light" => s.light = light_parse(value),
             "button" => s.buttons.extend(button_parse(value)),
             _ => {}
@@ -209,8 +278,7 @@ mod tests {
                     stages: vec![(800, 800), (1600, 1600)],
                     active: Some(1),
                     poll: 500,
-                    idle: 300,
-                    low_battery: 15,
+                    power: Some(Power { idle: 300, low_battery: 15 }),
                     light: Some(Light { effect: Effect::Wave, color: [1, 2, 255], brightness: 40, reverse: true }),
                     buttons: vec![
                         Button { id: 0x04, layers: [Bind::Key { mods: 3, key: 6 }, Bind::Media(0xE9)] },
@@ -228,14 +296,58 @@ mod tests {
                     stages: vec![(400, 400)],
                     active: None,
                     poll: 1000,
-                    idle: 900,
-                    low_battery: 5,
+                    power: None,
                     light: None,
                     buttons: vec![Button { id: 0x01, layers: [Bind::Mouse(1), Bind::Mouse(1)] }],
                 },
             },
         ];
         assert_eq!(parse(&format(&profiles)), profiles);
+    }
+
+    #[test]
+    fn share_codes_carry_a_whole_profile() {
+        let profile = Profile {
+            name: "Aim – low".into(),
+            settings: Settings {
+                dpi: (800, 600),
+                stages: vec![(400, 400), (800, 600)],
+                active: Some(1),
+                poll: 1000,
+                power: Some(Power { idle: 300, low_battery: 15 }),
+                light: Some(Light { effect: Effect::Static, color: [255, 0, 64], brightness: 80, reverse: false }),
+                buttons: vec![Button {
+                    id: 0x05,
+                    layers: [Bind::Clutch((400, 400)), Bind::Turbo { button: 1, interval: 50 }],
+                }],
+            },
+        };
+        let code = share_code(&profile);
+        assert!(code.starts_with("OD1.") && !code.contains(char::is_whitespace), "{code}");
+        assert_eq!(from_share_code(&code), Some(profile.clone()));
+        // Line breaks and spaces picked up when pasting do not matter.
+        let wrapped: String = code
+            .chars()
+            .enumerate()
+            .flat_map(|(i, c)| if i % 40 == 39 { vec![c, '\n', ' '] } else { vec![c] })
+            .collect();
+        assert_eq!(from_share_code(&wrapped), Some(profile));
+        // Damage is noticed.
+        let mut broken = code.clone();
+        broken.replace_range(10..11, if &code[10..11] == "A" { "B" } else { "A" });
+        assert_eq!(from_share_code(&broken), None);
+        assert_eq!(from_share_code(&code[..code.len() - 9]), None);
+        for junk in ["", "OD1.", "OD1..0000", "hello", "OD1.@@@.0000", "OD2.AAAA.0000"] {
+            assert_eq!(from_share_code(junk), None, "{junk:?}");
+        }
+    }
+
+    #[test]
+    fn base64_handles_every_length() {
+        for len in 0..40usize {
+            let bytes: Vec<u8> = (0..len).map(|i| (i * 37 + 11) as u8).collect();
+            assert_eq!(unbase64(&base64(&bytes)), Some(bytes));
+        }
     }
 
     #[test]

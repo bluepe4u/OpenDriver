@@ -3,28 +3,33 @@
 //! One window, no account, no telemetry. Device settings and button binds are
 //! written straight into the device's own memory. Nothing runs in the
 //! background unless the user switches the helper on (see `background.rs`).
+//!
+//! The same program is also the command line (`opendriver get`, see `cli.rs`)
+//! and the optional helper (`opendriver --background`).
 
 #![windows_subsystem = "windows"]
 
 mod apps;
 mod background;
+mod cli;
 mod config;
 mod devices;
 mod hid;
 mod keys;
-mod model;
 mod page;
 mod pages;
 mod profiles;
 mod razer;
 mod ui;
 
+use std::time::Instant;
+
 use eframe::egui::{
     self, Align2, CursorIcon, PointerButton, Rect, ResizeDirection, Sense, Stroke, StrokeKind, UiBuilder,
     ViewportCommand, pos2, vec2,
 };
 
-use page::Device;
+use page::{Device, Source};
 use pages::Shared;
 use razer::Link;
 use ui::{Palette, mono, regular};
@@ -32,15 +37,30 @@ use ui::{Palette, mono, regular};
 const HEADER_HEIGHT: f32 = 54.0;
 const SIDEBAR_WIDTH: f32 = 232.0;
 const WINDOW_BUTTON: f32 = 46.0;
+/// Widest the page content gets, however wide the window is.
+const CONTENT_MAX: f32 = 1160.0;
 
 fn main() -> eframe::Result {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let flag = |name: &str| args.iter().any(|a| a == name);
     // The helper is this same program without a window.
-    if std::env::args().any(|a| a == "--background") {
+    if flag("--background") {
         background::run();
         return Ok(());
     }
+    // So is the command line: it answers on the console it was started from.
+    if args.first().is_some_and(|word| cli::COMMANDS.contains(&word.as_str())) {
+        use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+        unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+        let (text, code) = cli::run(&args);
+        print!("{text}");
+        std::process::exit(code);
+    }
+
     // `--demo` shows sample data without touching hardware, files or the helper.
-    let demo = std::env::args().any(|a| a == "--demo");
+    let demo = flag("--demo");
+    // `--bench` draws a few hundred frames flat out and reports how long one takes.
+    let bench = flag("--bench").then(Bench::default);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("OpenDriver")
@@ -50,7 +70,7 @@ fn main() -> eframe::Result {
             .with_icon(ui::icon()),
         ..Default::default()
     };
-    eframe::run_native("OpenDriver", options, Box::new(move |cc| Ok(Box::new(App::new(cc, demo)))))
+    eframe::run_native("OpenDriver", options, Box::new(move |cc| Ok(Box::new(App::new(cc, demo, bench)))))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -60,6 +80,16 @@ enum Page {
     Background,
 }
 
+/// Frame timing for `--bench`.
+#[derive(Default)]
+struct Bench {
+    frames: u32,
+    /// Seconds spent building and painting, per page.
+    spent: [f32; 4],
+    counted: [u32; 4],
+    started: Option<Instant>,
+}
+
 struct App {
     devices: Vec<Device>,
     shared: Shared,
@@ -67,10 +97,11 @@ struct App {
     rounded: bool,
     /// Whether the window had the focus on the previous frame.
     focused: bool,
+    bench: Option<Bench>,
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>, demo: bool) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, demo: bool, bench: Option<Bench>) -> Self {
         let ctx = &cc.egui_ctx;
         ui::install(ctx);
         // The app follows the system theme; these force one for testing.
@@ -79,8 +110,42 @@ impl App {
         } else if std::env::args().any(|a| a == "--dark") {
             ctx.set_theme(egui::Theme::Dark);
         }
-        let devices = devices::MODELS.iter().map(|model| Device::new(model, ctx, demo)).collect();
-        App { devices, shared: Shared::new(demo), page: Page::Device(0), rounded: false, focused: true }
+        let devices = if demo {
+            // Two sample devices: the tested wireless one and an untested wired
+            // one. `--none` shows the window with nothing plugged in.
+            let none = std::env::args().any(|a| a == "--none");
+            let shown = if none { [""; 2] } else { ["razer-pro-click-v2", "razer-deathadder-essential"] };
+            devices::MODELS
+                .iter()
+                .enumerate()
+                .map(|(i, model)| {
+                    Device::new(model, i, if shown.contains(&model.id) { Source::Demo } else { Source::Absent })
+                })
+                .collect()
+        } else {
+            let repaint = ctx.clone();
+            let hub = razer::spawn(devices::MODELS, move || repaint.request_repaint());
+            devices::MODELS
+                .iter()
+                .enumerate()
+                .map(|(i, model)| Device::new(model, i, Source::Live(hub.clone())))
+                .collect()
+        };
+        App { devices, shared: Shared::new(demo), page: Page::Device(0), rounded: false, focused: true, bench }
+    }
+
+    /// Keep the page on a device that is actually there.
+    fn follow_devices(&mut self) {
+        if let Page::Device(i) = self.page
+            && !self.devices[i].present()
+            && let Some(first) = self.devices.iter().position(Device::present)
+        {
+            self.page = Page::Device(first);
+        }
+    }
+
+    fn any_device(&self) -> bool {
+        self.devices.iter().any(Device::present)
     }
 }
 
@@ -102,7 +167,9 @@ impl eframe::App for App {
         for device in &mut self.devices {
             device.sync(pointer_down);
         }
+        self.follow_devices();
         self.shared.tick();
+        self.run_bench(ui.ctx(), frame);
 
         egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| {
             // The sidebar runs the full height; the header belongs to the page.
@@ -120,9 +187,11 @@ impl eframe::App for App {
             let content = Rect::from_min_max(main.min + vec2(22.0, 1.0), main.max - vec2(8.0, 0.0));
             ui.scope_builder(UiBuilder::new().max_rect(content), |ui| {
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                    // Room for the scroll bar, so cards keep an even margin.
-                    ui.set_max_width(ui.available_width() - 14.0);
+                    // Room for the scroll bar, so cards keep an even margin,
+                    // and a limit, so nothing stretches thin on a very wide window.
+                    ui.set_max_width((ui.available_width() - 14.0).min(CONTENT_MAX));
                     match self.page {
+                        Page::Device(_) if !self.any_device() => no_device(ui, &p),
                         Page::Device(i) => self.devices[i].page(ui, &p, &mut self.shared),
                         Page::Macros => pages::macros_page(ui, &p, &mut self.shared),
                         Page::Background => pages::background_page(ui, &p, &mut self.shared),
@@ -142,6 +211,48 @@ impl eframe::App for App {
 }
 
 impl App {
+    /// `--bench`: draw each page flat out for a while, then write the average
+    /// frame time per page to the error stream and close.
+    fn run_bench(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        const WARM_UP: u32 = 30;
+        const PER_PAGE: u32 = 150;
+        let Some(bench) = &mut self.bench else { return };
+        let start = *bench.started.get_or_insert_with(Instant::now);
+        let stage = (bench.frames.saturating_sub(WARM_UP) / PER_PAGE) as usize;
+        if bench.frames >= WARM_UP
+            && stage < 4
+            && let Some(cost) = frame.info().cpu_usage
+        {
+            bench.spent[stage] += cost;
+            bench.counted[stage] += 1;
+        }
+        bench.frames += 1;
+        match stage {
+            0 => self.page = Page::Device(0),
+            1 => {
+                self.page = Page::Device(0);
+                self.devices[0].show_tab(1);
+            }
+            2 => self.page = Page::Macros,
+            3 => self.page = Page::Background,
+            _ => {
+                let names = ["settings", "buttons", "macros", "background"];
+                let mut report = format!("startup to first frame: {:.0} ms\n", 0.0);
+                report.clear();
+                for (k, name) in names.iter().enumerate() {
+                    let average = bench.spent[k] / bench.counted[k].max(1) as f32 * 1000.0;
+                    report += &format!("{name}: {average:.2} ms per frame over {} frames\n", bench.counted[k]);
+                }
+                report += &format!("whole run: {:.1} s for {} frames\n", start.elapsed().as_secs_f32(), bench.frames);
+                eprint!("{report}");
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                self.bench = None;
+                return;
+            }
+        }
+        ctx.request_repaint();
+    }
+
     /// The top strip of the window: it is the title bar (drag, window
     /// buttons) and the page's own header (title, status) at once.
     fn header(&mut self, ui: &mut egui::Ui, p: &Palette, full: Rect, header: Rect) {
@@ -163,7 +274,9 @@ impl App {
         ui::paint_caps(ui.painter(), pos2(full.left() + 46.0, y), Align2::LEFT_CENTER, "OpenDriver", 12.0, p.text);
 
         // Page title.
+        let no_device = !self.any_device();
         let title = match self.page {
+            Page::Device(_) if no_device => "Devices".to_owned(),
             Page::Device(i) => self.devices[i].title(),
             Page::Macros => "Macros".to_owned(),
             Page::Background => "Background".to_owned(),
@@ -174,12 +287,15 @@ impl App {
         let painter = ui.painter();
         let mut x = buttons_left - 14.0;
         let (dot, status) = match self.page {
+            Page::Device(_) if no_device => (Some(p.muted), "None connected".to_owned()),
             Page::Device(i) => {
                 let device = &self.devices[i];
-                if device.snap.link == Link::Online {
+                if device.snap.link == Link::Online
+                    && let Some((level, charging)) = device.snap.battery
+                {
                     let glyph = Rect::from_min_size(pos2(x - 27.0, y - 6.5), vec2(27.0, 13.0));
-                    ui::paint_battery(painter, glyph, p, device.snap.battery, device.snap.charging);
-                    let label = format!("{}%", device.snap.battery);
+                    ui::paint_battery(painter, glyph, p, level, charging);
+                    let label = format!("{level}%");
                     let drawn =
                         painter.text(pos2(glyph.left() - 8.0, y), Align2::RIGHT_CENTER, label, mono(12.5), p.text);
                     x = drawn.left() - 18.0;
@@ -242,7 +358,7 @@ impl App {
         }
     }
 
-    /// Devices first, then the app-wide pages.
+    /// The devices that are plugged in, then the app-wide pages.
     fn sidebar(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let bottom = ui.max_rect().bottom();
         let heading = |ui: &mut egui::Ui, label: &str| {
@@ -255,7 +371,9 @@ impl App {
 
         ui.add_space(6.0);
         heading(ui, "Devices");
-        for (i, device) in self.devices.iter().enumerate() {
+        let mut any = false;
+        for (i, device) in self.devices.iter().enumerate().filter(|(_, device)| device.present()) {
+            any = true;
             let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::click());
             let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
             if self.page == Page::Device(i) {
@@ -275,14 +393,16 @@ impl App {
                 p.text,
             );
             painter.text(pos2(rect.left() + 44.0, y + 10.0), Align2::LEFT_CENTER, device.status(), mono(11.0), p.muted);
-            let dot = match device.snap.link {
-                Link::Online => p.ok,
-                Link::Asleep => p.warn,
-                Link::Missing => p.switch_off,
-            };
+            let dot = if online { p.ok } else { p.warn };
             painter.circle_filled(pos2(rect.right() - 14.0, y), 3.5, dot);
             if resp.clicked() {
                 self.page = Page::Device(i);
+            }
+        }
+        if !any {
+            let on_devices = matches!(self.page, Page::Device(_));
+            if ui::nav_item(ui, p, "None connected", on_devices, None) {
+                self.page = Page::Device(0);
             }
         }
 
@@ -312,6 +432,27 @@ impl App {
             p.muted,
         );
     }
+}
+
+/// What the device page shows while nothing is plugged in: what to do, and
+/// which devices are known.
+fn no_device(ui: &mut egui::Ui, p: &Palette) {
+    ui.add_space(16.0);
+    ui::text(
+        ui,
+        "Plug in a supported mouse by its USB dongle or cable. It appears here by itself.",
+        regular(14.0),
+        p.muted,
+    );
+    ui.add_space(6.0);
+    ui::card(ui, p, "Supported devices", |ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        for model in devices::MODELS {
+            let note = if model.tested { "Tested on hardware" } else { "From OpenRazer's data, untested" };
+            ui::row(ui, p, &format!("{} {}", model.maker, model.name), note);
+        }
+        ui.add_space(4.0);
+    });
 }
 
 /// Edges and corners that resize the window, since it has no native frame.

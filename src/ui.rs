@@ -38,11 +38,6 @@ pub struct Palette {
     pub danger: Color32,
     /// Track of a switch that is off.
     pub switch_off: Color32,
-    /// Blueprint drawings: paper, grid, linework, strong linework.
-    pub paper: Color32,
-    pub grid: Color32,
-    pub draft: Color32,
-    pub draft_strong: Color32,
 }
 
 pub fn palette(dark: bool) -> Palette {
@@ -64,10 +59,6 @@ pub fn palette(dark: bool) -> Palette {
             warn: c(0xF5, 0x9E, 0x0B),
             danger: c(0xEF, 0x44, 0x44),
             switch_off: c(0x3C, 0x3C, 0x3C),
-            paper: c(0x0E, 0x18, 0x2A),
-            grid: c(0x18, 0x29, 0x46),
-            draft: c(0x7F, 0xA9, 0xE8),
-            draft_strong: c(0xD9, 0xE8, 0xFF),
         }
     } else {
         Palette {
@@ -86,10 +77,6 @@ pub fn palette(dark: bool) -> Palette {
             warn: c(0xB4, 0x6E, 0x06),
             danger: c(0xDC, 0x26, 0x26),
             switch_off: c(0xC4, 0xC4, 0xC0),
-            paper: c(0xE6, 0xEE, 0xFA),
-            grid: c(0xCF, 0xDC, 0xF2),
-            draft: c(0x3B, 0x69, 0xB8),
-            draft_strong: c(0x14, 0x35, 0x73),
         }
     }
 }
@@ -395,6 +382,17 @@ pub fn link(ui: &mut Ui, p: &Palette, label: &str) -> bool {
     resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
 
+/// A quiet text button that can be unavailable.
+pub fn link_if(ui: &mut Ui, p: &Palette, label: &str, enabled: bool) -> bool {
+    if enabled {
+        return link(ui, p, label);
+    }
+    let galley = ui.painter().layout_job(caps_job(label, 11.0, p.muted));
+    let (rect, _) = ui.allocate_exact_size(galley.size() + vec2(4.0, 6.0), Sense::hover());
+    paint_caps(ui.painter(), rect.center(), Align2::CENTER_CENTER, label, 11.0, p.muted.gamma_multiply(0.4));
+    false
+}
+
 /// An on/off switch. Returns true when flipped.
 pub fn toggle(ui: &mut Ui, p: &Palette, on: &mut bool) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(34.0, 20.0), Sense::click());
@@ -478,26 +476,16 @@ pub fn dot(ui: &mut Ui, color: Color32) {
 }
 
 /// A clickable "01  name ........ [value]" line, e.g. a button and its
-/// function. `changed` marks a value that differs from the factory default;
-/// `lit` highlights the row. Returns (clicked, hovered).
-pub fn value_row(
-    ui: &mut Ui,
-    p: &Palette,
-    index: &str,
-    name: &str,
-    value: &str,
-    changed: bool,
-    lit: bool,
-) -> (bool, bool) {
+/// function. `changed` marks a value that differs from the factory default.
+pub fn value_row(ui: &mut Ui, p: &Palette, index: &str, name: &str, value: &str, changed: bool) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     let painter = ui.painter();
-    if lit || resp.hovered() {
+    if resp.hovered() {
         painter.rect_filled(rect.expand2(vec2(8.0, 0.0)), 8, p.well);
     }
     let y = rect.center().y;
-    let index_color = if lit { p.accent } else { p.muted };
-    painter.text(pos2(rect.left(), y), Align2::LEFT_CENTER, index, mono(11.0), index_color);
+    painter.text(pos2(rect.left(), y), Align2::LEFT_CENTER, index, mono(11.0), p.muted);
     painter.text(pos2(rect.left() + 30.0, y), Align2::LEFT_CENTER, name, regular(14.0), p.text);
     let galley = painter.layout_no_wrap(value.to_owned(), mono(12.0), p.text);
     let chip = Rect::from_min_max(
@@ -507,7 +495,7 @@ pub fn value_row(
     let (fill, ink) = if changed { (p.ink, p.on_ink) } else { (p.raised, p.text) };
     painter.rect_filled(chip, 6, fill);
     painter.galley_with_override_text_color(chip.center() - galley.size() / 2.0, galley, ink);
-    (resp.clicked(), resp.hovered())
+    resp.clicked()
 }
 
 /// A switch with a label and an explanation. Returns true when flipped.

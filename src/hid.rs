@@ -41,17 +41,18 @@ fn open(path: &[u16]) -> Option<HANDLE> {
 }
 
 impl Hid {
-    /// Open the first present collection of `vendor_id` whose product id is
-    /// accepted by `wanted` and whose feature report is `feature_len` bytes.
-    pub fn find(vendor_id: u16, feature_len: u16, wanted: impl Fn(u16) -> bool) -> Option<Hid> {
+    /// Open every present collection of `vendor_id` whose feature report is
+    /// `feature_len` bytes. One pass over the system's HID devices finds all
+    /// supported devices at once.
+    pub fn scan(vendor_id: u16, feature_len: u16) -> Vec<Hid> {
         unsafe {
             let mut guid: GUID = std::mem::zeroed();
             HidD_GetHidGuid(&mut guid);
             let set = SetupDiGetClassDevsW(&guid, null(), null_mut(), DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
             if set as isize == -1 || set as isize == 0 {
-                return None;
+                return Vec::new();
             }
-            let mut found = None;
+            let mut found = Vec::new();
             let mut index = 0;
             loop {
                 let mut iface: SP_DEVICE_INTERFACE_DATA = std::mem::zeroed();
@@ -84,14 +85,11 @@ impl Hid {
                 let path = std::slice::from_raw_parts((buf.as_ptr() as *const u8).add(4) as *const u16, chars);
 
                 let Some(handle) = open(path) else { continue };
-                // Dropping `hid` closes the handle when it is not the one we want.
+                // Dropping `hid` closes the handle when it is not one we want.
                 let mut hid = Hid { handle, product_id: 0 };
-                if let Some(pid) = hid.matches(vendor_id, feature_len)
-                    && wanted(pid)
-                {
+                if let Some(pid) = hid.matches(vendor_id, feature_len) {
                     hid.product_id = pid;
-                    found = Some(hid);
-                    break;
+                    found.push(hid);
                 }
             }
             SetupDiDestroyDeviceInfoList(set);
@@ -118,12 +116,30 @@ impl Hid {
             (status == HIDP_STATUS_SUCCESS && caps.FeatureReportByteLength == feature_len).then_some(attr.ProductID)
         }
     }
+}
 
-    pub fn set_feature(&self, report: &[u8]) -> bool {
+/// Something feature reports can be exchanged with: a real HID collection,
+/// or a simulated device in tests.
+pub trait Port: Send {
+    fn product_id(&self) -> u16;
+    fn set_feature(&self, report: &[u8]) -> bool;
+    fn get_feature(&self, report: &mut [u8]) -> bool;
+    /// True when replies are ready at once (a simulation), so nothing waits.
+    fn instant(&self) -> bool {
+        false
+    }
+}
+
+impl Port for Hid {
+    fn product_id(&self) -> u16 {
+        self.product_id
+    }
+
+    fn set_feature(&self, report: &[u8]) -> bool {
         unsafe { truthy(HidD_SetFeature(self.handle, report.as_ptr() as *const c_void, report.len() as u32)) }
     }
 
-    pub fn get_feature(&self, report: &mut [u8]) -> bool {
+    fn get_feature(&self, report: &mut [u8]) -> bool {
         unsafe { truthy(HidD_GetFeature(self.handle, report.as_mut_ptr() as *mut c_void, report.len() as u32)) }
     }
 }
