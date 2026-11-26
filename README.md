@@ -120,3 +120,7 @@ elsewhere.
 
 Not affiliated with Razer. Protocol knowledge comes from the
 [OpenRazer](https://github.com/openrazer/openrazer) project.
+
+## Licence
+
+MIT, see [LICENSE](LICENSE).

@@ -2,6 +2,7 @@
 name = "opendriver"
 version = "0.6.0"
 edition = "2024"
+license = "MIT"
 description = "Small, vendor-free settings app for input devices - starting with the Razer Pro Click V2"
 
 [dependencies]
